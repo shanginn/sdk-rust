@@ -13,7 +13,7 @@ use futures_util::{
     sink, stream,
     stream::FuturesUnordered,
 };
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
 use std::{
     mem,
     net::SocketAddr,
@@ -57,7 +57,7 @@ impl PollerLoadSpikyWf {
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         for _ in 0..5 {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     JitteryEchoActivities::echo,
                     "hi!".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
@@ -80,10 +80,8 @@ struct PollerLoadSustainedWf;
 impl PollerLoadSustainedWf {
     #[run(name = "poller_load")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        let rs = ctx.random_seed();
-        let mut rand = rand::rngs::SmallRng::seed_from_u64(rs);
         for _ in 0..100 {
-            let jitterms = rand.random_range(1000..3000);
+            let jitterms = 1000 + ctx.random::<u64>() % 2000;
             ctx.timer(Duration::from_millis(jitterms)).await;
         }
 
@@ -104,7 +102,7 @@ impl PollerLoadSpikeThenSustainedWf {
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         for _ in 0..5 {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     JitteryEchoActivities::echo,
                     "hi!".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
@@ -138,21 +136,21 @@ async fn poller_load_spiky() {
     let mut starter = CoreWfStarter::new_with_runtime("poller_load", rt);
     starter.sdk_config.max_cached_workflows = 5000;
     starter.sdk_config.tuner = Arc::new(TunerHolder::fixed_size(1000, 1000, 100, 100));
-    starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::Autoscaling {
+    starter.sdk_config.workflow_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
-    starter.sdk_config.activity_task_poller_behavior = PollerBehavior::Autoscaling {
+    });
+    starter.sdk_config.activity_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
+    });
     let mut worker = starter.worker().await;
     let submitter = worker.get_submitter_handle();
 
     worker.register_activities(JitteryEchoActivities);
-    worker.register_workflow::<PollerLoadSpikyWf>();
+    worker.register_workflow::<PollerLoadSpikyWf>().unwrap();
     let client = starter.get_client().await;
     let tq = starter.get_task_queue().to_owned();
 
@@ -280,14 +278,14 @@ async fn poller_load_sustained() {
     let mut starter = CoreWfStarter::new_with_runtime("poller_load", rt);
     starter.sdk_config.max_cached_workflows = 5000;
     starter.sdk_config.tuner = Arc::new(TunerHolder::fixed_size(1000, 100, 100, 100));
-    starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::Autoscaling {
+    starter.sdk_config.workflow_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
+    });
     starter.sdk_config.task_types = WorkerTaskTypes::workflow_only();
     let mut worker = starter.worker().await;
-    worker.register_workflow::<PollerLoadSustainedWf>();
+    worker.register_workflow::<PollerLoadSustainedWf>().unwrap();
     let client = starter.get_client().await;
     let tq = starter.get_task_queue().to_owned();
 
@@ -355,21 +353,23 @@ async fn poller_load_spike_then_sustained() {
     let mut starter = CoreWfStarter::new_with_runtime("poller_load", rt);
     starter.sdk_config.max_cached_workflows = 5000;
     starter.sdk_config.tuner = Arc::new(TunerHolder::fixed_size(1000, 100, 100, 100));
-    starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::Autoscaling {
+    starter.sdk_config.workflow_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
-    starter.sdk_config.activity_task_poller_behavior = PollerBehavior::Autoscaling {
+    });
+    starter.sdk_config.activity_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
+    });
     let mut worker = starter.worker().await;
     let submitter = worker.get_submitter_handle();
 
     worker.register_activities(JitteryEchoActivities);
-    worker.register_workflow::<PollerLoadSpikeThenSustainedWf>();
+    worker
+        .register_workflow::<PollerLoadSpikeThenSustainedWf>()
+        .unwrap();
     let client = starter.get_client().await;
     let tq = starter.get_task_queue().to_owned();
 

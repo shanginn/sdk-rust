@@ -1,13 +1,31 @@
 use crate::common::{NAMESPACE, eventually, get_integ_client, rand_6_chars};
 use futures::TryStreamExt;
 use std::time::{Duration, SystemTime};
-use temporalio_client::schedules::{
-    CreateScheduleOptions, ListSchedulesOptions, ScheduleAction, ScheduleBackfill,
-    ScheduleCalendarSpec, ScheduleOverlapPolicy, ScheduleSpec,
+use temporalio_client::{
+    UntypedWorkflow,
+    schedules::{
+        CreateScheduleOptions, ListSchedulesOptions, ScheduleAction, ScheduleBackfill,
+        ScheduleCalendarSpec, ScheduleDescriptionAction, ScheduleOverlapPolicy, ScheduleSpec,
+    },
 };
+use temporalio_common::{data_converters::RawValue, protos::temporal::api::common::v1::Payload};
+use temporalio_macros::{workflow, workflow_methods};
+use temporalio_sdk::{WorkflowContext, WorkflowResult};
 
 async fn test_client() -> temporalio_client::Client {
     get_integ_client(NAMESPACE.to_string(), None).await
+}
+
+#[workflow]
+#[derive(Default)]
+struct ScheduleInputWorkflow;
+
+#[workflow_methods]
+impl ScheduleInputWorkflow {
+    #[run]
+    async fn run(_ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
+        Ok(input)
+    }
 }
 
 #[tokio::test]
@@ -20,7 +38,8 @@ async fn create_and_describe_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -34,12 +53,12 @@ async fn create_and_describe_schedule() {
 
     assert_eq!(handle.schedule_id(), schedule_id);
 
-    let desc = handle.describe().await.unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert!(desc.paused());
     assert_eq!(desc.note(), Some("created paused for testing"));
     assert!(!desc.conflict_token().is_empty());
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -52,7 +71,8 @@ async fn create_schedule_with_calendar_spec() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -65,11 +85,11 @@ async fn create_schedule_with_calendar_spec() {
         .await
         .unwrap();
 
-    let desc = handle.describe().await.unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     let raw_spec = desc.raw().schedule.as_ref().unwrap().spec.as_ref().unwrap();
     assert_eq!(raw_spec.structured_calendar.len(), 1);
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -82,7 +102,8 @@ async fn create_schedule_with_trigger_immediately() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -97,7 +118,10 @@ async fn create_schedule_with_trigger_immediately() {
         || {
             let handle = client.get_schedule_handle(&schedule_id);
             async move {
-                let desc = handle.describe().await.map_err(|e| e.to_string())?;
+                let desc = handle
+                    .describe(Default::default())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if desc.action_count() > 0 {
                     Ok(desc)
                 } else {
@@ -112,7 +136,7 @@ async fn create_schedule_with_trigger_immediately() {
 
     assert!(desc.action_count() >= 1);
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -125,7 +149,8 @@ async fn pause_and_unpause_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -135,26 +160,35 @@ async fn pause_and_unpause_schedule() {
         .await
         .unwrap();
 
-    let desc = handle.describe().await.unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert!(!desc.paused());
 
-    handle.pause(Some("pausing for maintenance")).await.unwrap();
-    let desc = handle.describe().await.unwrap();
+    handle
+        .pause(Some("pausing for maintenance"), Default::default())
+        .await
+        .unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert!(desc.paused());
     assert_eq!(desc.note(), Some("pausing for maintenance"));
 
-    handle.unpause(Some("maintenance complete")).await.unwrap();
-    let desc = handle.describe().await.unwrap();
+    handle
+        .unpause(Some("maintenance complete"), Default::default())
+        .await
+        .unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert!(!desc.paused());
     assert_eq!(desc.note(), Some("maintenance complete"));
 
     // Verify None uses default note
-    handle.pause(None::<&str>).await.unwrap();
-    let desc = handle.describe().await.unwrap();
+    handle
+        .pause(None::<&str>, Default::default())
+        .await
+        .unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert!(desc.paused());
     assert!(desc.note().is_some());
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -167,7 +201,8 @@ async fn update_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -180,16 +215,19 @@ async fn update_schedule() {
         .unwrap();
 
     handle
-        .update(|u| {
-            u.set_note("updated notes");
-        })
+        .update(
+            |u| {
+                u.set_note("updated notes");
+            },
+            Default::default(),
+        )
         .await
         .unwrap();
 
-    let desc = handle.describe().await.unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert_eq!(desc.note(), Some("updated notes"));
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -202,7 +240,8 @@ async fn trigger_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -213,7 +252,7 @@ async fn trigger_schedule() {
         .unwrap();
 
     handle
-        .trigger(ScheduleOverlapPolicy::AllowAll)
+        .trigger(ScheduleOverlapPolicy::AllowAll, Default::default())
         .await
         .unwrap();
 
@@ -221,7 +260,10 @@ async fn trigger_schedule() {
         || {
             let handle = client.get_schedule_handle(&schedule_id);
             async move {
-                let desc = handle.describe().await.map_err(|e| e.to_string())?;
+                let desc = handle
+                    .describe(Default::default())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if desc.action_count() > 0 {
                     Ok(desc)
                 } else {
@@ -236,7 +278,7 @@ async fn trigger_schedule() {
 
     assert!(desc.action_count() >= 1);
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -249,7 +291,8 @@ async fn backfill_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -263,13 +306,16 @@ async fn backfill_schedule() {
     let now = SystemTime::now();
     let two_hours_ago = now - Duration::from_secs(7200);
     handle
-        .backfill([ScheduleBackfill::new(two_hours_ago, now)
-            .overlap_policy(ScheduleOverlapPolicy::AllowAll)
-            .build()])
+        .backfill(
+            [ScheduleBackfill::new(two_hours_ago, now)
+                .overlap_policy(ScheduleOverlapPolicy::AllowAll)
+                .build()],
+            Default::default(),
+        )
         .await
         .unwrap();
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -282,7 +328,8 @@ async fn delete_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -294,9 +341,9 @@ async fn delete_schedule() {
         .unwrap();
 
     let handle = client.get_schedule_handle(&schedule_id);
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 
-    let err = handle.describe().await.unwrap_err();
+    let err = handle.describe(Default::default()).await.unwrap_err();
     assert!(err.to_string().contains("not found") || err.to_string().contains("NotFound"));
 }
 
@@ -310,7 +357,8 @@ async fn get_schedule_handle_for_existing_schedule() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -322,10 +370,10 @@ async fn get_schedule_handle_for_existing_schedule() {
         .unwrap();
 
     let handle = client.get_schedule_handle(&schedule_id);
-    let desc = handle.describe().await.unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
     assert!(desc.paused());
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
 }
 
 #[tokio::test]
@@ -343,7 +391,8 @@ async fn list_schedules() {
                 &schedule_id,
                 CreateScheduleOptions::builder()
                     .action(ScheduleAction::start_workflow(
-                        "MyWorkflow",
+                        ScheduleInputWorkflow::run,
+                        String::new(),
                         "my-task-queue",
                         format!("wf-{}", rand_6_chars()),
                     ))
@@ -389,7 +438,11 @@ async fn list_schedules() {
     assert_eq!(found_ids.len(), num_schedules);
 
     for id in &schedule_ids {
-        client.get_schedule_handle(id).delete().await.unwrap();
+        client
+            .get_schedule_handle(id)
+            .delete(Default::default())
+            .await
+            .unwrap();
     }
 }
 
@@ -403,7 +456,8 @@ async fn describe_accessors_match_created_values() {
             &schedule_id,
             CreateScheduleOptions::builder()
                 .action(ScheduleAction::start_workflow(
-                    "MyWorkflow",
+                    ScheduleInputWorkflow::run,
+                    String::new(),
                     "my-task-queue",
                     format!("wf-{}", rand_6_chars()),
                 ))
@@ -415,7 +469,7 @@ async fn describe_accessors_match_created_values() {
         .await
         .unwrap();
 
-    let desc = handle.describe().await.unwrap();
+    let desc = handle.describe(Default::default()).await.unwrap();
 
     assert!(desc.paused());
     assert_eq!(desc.note(), Some("accessors test"));
@@ -426,5 +480,101 @@ async fn describe_accessors_match_created_values() {
     assert!(desc.running_actions().is_empty());
     assert!(desc.create_time().is_some());
 
-    handle.delete().await.unwrap();
+    handle.delete(Default::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn create_schedule_with_workflow_input() {
+    let client = test_client().await;
+    let schedule_id = format!("sched-with-input-{}", rand_6_chars());
+    let workflow_id = format!("wf-{}", rand_6_chars());
+
+    let expected_payload = Payload {
+        metadata: [("encoding".to_string(), b"json/plain".to_vec())]
+            .into_iter()
+            .collect(),
+        data: b"\"hello\"".to_vec(),
+        ..Default::default()
+    };
+
+    let handle = client
+        .create_schedule(
+            &schedule_id,
+            CreateScheduleOptions::builder()
+                .action(ScheduleAction::start_workflow(
+                    UntypedWorkflow::new("MyWorkflow"),
+                    RawValue::new(vec![expected_payload.clone()]),
+                    "my-task-queue",
+                    workflow_id.clone(),
+                ))
+                .spec(ScheduleSpec::from_interval(Duration::from_secs(3600)))
+                .paused(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+
+    let desc = handle.describe(Default::default()).await.unwrap();
+    assert!(desc.paused());
+
+    let ScheduleDescriptionAction::StartWorkflow(action) = desc.action() else {
+        panic!("expected start workflow action")
+    };
+    assert_eq!(action.workflow_type(), "MyWorkflow");
+    assert_eq!(action.task_queue(), "my-task-queue");
+    assert_eq!(action.workflow_id(), workflow_id);
+    assert_eq!(
+        action.raw_args().expect("input should be present"),
+        std::slice::from_ref(&expected_payload)
+    );
+
+    let stored: RawValue = action
+        .args()
+        .await
+        .unwrap()
+        .expect("input should be present");
+    assert_eq!(stored.payloads, vec![expected_payload]);
+
+    handle.delete(Default::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn schedule_action_start_workflow_encodes_typed_input() {
+    let client = test_client().await;
+    let schedule_id = format!("sched-typed-input-{}", rand_6_chars());
+    let workflow_id = format!("wf-{}", rand_6_chars());
+
+    let handle = client
+        .create_schedule(
+            &schedule_id,
+            CreateScheduleOptions::builder()
+                .action(ScheduleAction::start_workflow(
+                    ScheduleInputWorkflow::run,
+                    "hello".to_string(),
+                    "my-task-queue",
+                    workflow_id.clone(),
+                ))
+                .spec(ScheduleSpec::from_interval(Duration::from_secs(3600)))
+                .paused(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+
+    let desc = handle.describe(Default::default()).await.unwrap();
+    let ScheduleDescriptionAction::StartWorkflow(action) = desc.action() else {
+        panic!("expected start workflow action")
+    };
+    assert_eq!(action.workflow_type(), "ScheduleInputWorkflow");
+    assert_eq!(action.task_queue(), "my-task-queue");
+    assert_eq!(action.workflow_id(), workflow_id);
+
+    let stored: String = action
+        .args()
+        .await
+        .unwrap()
+        .expect("input should be present");
+    assert_eq!(stored, "hello");
+
+    handle.delete(Default::default()).await.unwrap();
 }

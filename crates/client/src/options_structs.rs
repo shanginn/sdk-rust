@@ -1,12 +1,15 @@
-use crate::{HttpConnectProxyOptions, RetryOptions, VERSION, callback_based};
+use crate::{
+    ClientInterceptor, HttpConnectProxyOptions, RetryOptions, RpcOptions, VERSION, callback_based,
+};
 use http::Uri;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_common::{
+    RetryPolicy,
     data_converters::DataConverter,
     protos::temporal::api::{
         common::{
             self,
-            v1::{Header, Payload, Payloads},
+            v1::{Header, Payloads},
         },
         enums::v1::{
             ArchivalState, HistoryEventFilterType, QueryRejectCondition, WorkflowIdConflictPolicy,
@@ -15,8 +18,10 @@ use temporalio_common::{
         replication::v1::ClusterReplicationConfig,
         workflowservice::v1::RegisterNamespaceRequest,
     },
+    search_attributes::SearchAttributes,
     telemetry::metrics::TemporalMeter,
 };
+use tokio_rustls::rustls::client::danger::ServerCertVerifier;
 use url::Url;
 
 /// Options for [crate::Connection::connect].
@@ -46,6 +51,11 @@ pub struct ConnectionOptions {
     /// An API key to use for auth. If set, TLS will be enabled by default, but without any mTLS
     /// specific settings.
     pub api_key: Option<String>,
+    /// When set, limits the time allowed to establish the initial TCP/TLS connection to the
+    /// server. If the connection cannot be established within this duration, `connect` will
+    /// return an error. When `None` (the default), no explicit timeout is applied and the
+    /// connection attempt may block indefinitely (subject to OS-level TCP timeouts).
+    pub connect_timeout: Option<Duration>,
     /// Retry configuration for the server client. Default is [RetryOptions::default]
     #[builder(default)]
     pub retry_options: RetryOptions,
@@ -77,6 +87,17 @@ pub struct ConnectionOptions {
     pub disable_error_code_metric_tags: bool,
     /// If set, all gRPC calls will be routed through the provided service.
     pub service_override: Option<callback_based::CallbackBasedGrpcService>,
+    /// Controls transport-level gRPC compression for the client. Defaults to
+    /// [GrpcCompression::Gzip], which compresses outbound request bodies and accepts
+    /// compressed responses. Set to [GrpcCompression::None] to opt out.
+    /// If service_override is specified, is forced to `None`.
+    #[builder(default)]
+    pub grpc_compression: GrpcCompression,
+    /// Payload size limit options for this connection. Defaults to the standard warning thresholds;
+    /// disable an individual warning by setting its threshold to `0`.
+    /// NOTE: Experimental
+    #[builder(default)]
+    pub payload_limits: PayloadLimitsOptions,
 
     // Internal / Core-based SDK only options below =============================================
     /// If set true, get_system_info will not be called upon connection.
@@ -119,7 +140,7 @@ impl ConnectionOptions {
 }
 
 /// Options for [crate::Client::new].
-#[derive(Clone, Debug, bon::Builder)]
+#[derive(Clone, derive_more::Debug, bon::Builder)]
 #[non_exhaustive]
 #[builder(start_fn = new, on(String, into), state_mod(vis = "pub"))]
 pub struct ClientOptions {
@@ -129,10 +150,26 @@ pub struct ClientOptions {
     /// The data converter used for serializing/deserializing payloads.
     #[builder(default)]
     pub data_converter: DataConverter,
+    /// Interceptors for high-level client operations, ordered outermost to innermost.
+    #[builder(default)]
+    #[debug(skip)]
+    pub client_interceptors: Vec<Arc<dyn ClientInterceptor>>,
+}
+
+/// Selects the transport-level compression used for gRPC calls. See
+/// [ConnectionOptions::grpc_compression].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum GrpcCompression {
+    /// Do not compress requests or advertise acceptance of compressed responses.
+    None,
+    /// Gzip-compress outbound requests and accept gzip-compressed responses.
+    #[default]
+    Gzip,
 }
 
 /// Configuration options for TLS
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TlsOptions {
     /// Bytes representing the root CA certificate used by the server. If not set, and the server's
     /// cert is issued by someone the operating system trusts, verification will still work (ex:
@@ -143,6 +180,43 @@ pub struct TlsOptions {
     pub domain: Option<String>,
     /// TLS info for the client. If specified, core will attempt to use mTLS.
     pub client_tls_options: Option<ClientTlsOptions>,
+    /// Optional custom server certificate verifier. When set, this replaces the default
+    /// certificate verification and `server_root_ca_cert` is ignored.
+    ///
+    /// This is useful for:
+    /// - Certificate pinning
+    /// - Custom trust-domain validation (e.g., SAN-URI extraction)
+    /// - Federated root certificate stores
+    ///
+    /// # WARNING
+    /// Implementing a custom `ServerCertVerifier` can lead to severely insecure TLS connections
+    /// (e.g., disabling all validation or allowing man-in-the-middle attacks) if not done carefully.
+    /// Only use this if you know exactly what you are doing.
+    ///
+    /// The verifier must implement [`ServerCertVerifier`] from the `rustls` crate.
+    /// Note that `domain` is still respected for the `:authority` header / origin override
+    /// even when a custom verifier is set.
+    pub server_cert_verifier: Option<Arc<dyn ServerCertVerifier>>,
+}
+
+impl std::fmt::Debug for TlsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsOptions")
+            .field(
+                "server_root_ca_cert",
+                &self
+                    .server_root_ca_cert
+                    .as_ref()
+                    .map(|c| format!("{} bytes", c.len())),
+            )
+            .field("domain", &self.domain)
+            .field("client_tls_options", &self.client_tls_options)
+            .field(
+                "server_cert_verifier",
+                &self.server_cert_verifier.as_ref().map(|_| "<custom>"),
+            )
+            .finish()
+    }
 }
 
 /// If using mTLS, both the client cert and private key must be specified, this contains them.
@@ -184,6 +258,27 @@ impl Default for DnsLoadBalancingOptions {
     fn default() -> Self {
         Self {
             resolution_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Payload size limit options for a connection.
+/// NOTE: Experimental
+#[derive(Clone, Debug)]
+pub struct PayloadLimitsOptions {
+    /// Warning threshold (bytes) for the size of an outbound payload-bearing field; over-threshold
+    /// fields are logged but still sent to server. Defaults to 512 KiB. Set to `0` to disable.
+    pub payloads_warn_size: u64,
+    /// Warning threshold (bytes) for outbound memo sizes; over-threshold memos are logged but still
+    /// sent to server. Defaults to 2 KiB. Set to `0` to disable.
+    pub memo_warn_size: u64,
+}
+
+impl Default for PayloadLimitsOptions {
+    fn default() -> Self {
+        Self {
+            payloads_warn_size: 512 * 1024,
+            memo_warn_size: 2 * 1024,
         }
     }
 }
@@ -230,8 +325,8 @@ pub struct WorkflowStartOptions {
     /// Optionally set a cron schedule for the workflow
     pub cron_schedule: Option<String>,
 
-    /// Optionally associate extra search attributes with a workflow
-    pub search_attributes: Option<HashMap<String, Payload>>,
+    /// Additional search attributes for the workflow.
+    pub search_attributes: Option<SearchAttributes>,
 
     /// Optionally enable Eager Workflow Start, a latency optimization using local workers
     /// NOTE: Experimental
@@ -239,7 +334,8 @@ pub struct WorkflowStartOptions {
     pub enable_eager_workflow_start: bool,
 
     /// Optionally set a retry policy for the workflow
-    pub retry_policy: Option<common::v1::RetryPolicy>,
+    #[builder(into)]
+    pub retry_policy: Option<RetryPolicy>,
 
     /// If set, send a signal to the workflow atomically with start.
     /// The workflow will receive this signal before its first task.
@@ -266,6 +362,10 @@ pub struct WorkflowStartOptions {
 
     /// Multi-line static details for the workflow, shown in the Temporal UI.
     pub static_details: Option<String>,
+
+    /// Controls for the RPC used to start the workflow.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// A signal to send atomically when starting a workflow.
@@ -286,17 +386,23 @@ pub struct WorkflowStartSignal {
 pub use temporalio_common::Priority;
 
 /// Options for fetching workflow results
-#[derive(Debug, Clone, Copy, bon::Builder)]
+#[derive(Debug, Clone, bon::Builder)]
 #[non_exhaustive]
 pub struct WorkflowGetResultOptions {
     /// If true (the default), follows to the next workflow run in the execution chain while
     /// retrieving results.
     #[builder(default = true)]
     pub follow_runs: bool,
+    /// Controls for each history RPC used to retrieve the result.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 impl Default for WorkflowGetResultOptions {
     fn default() -> Self {
-        Self { follow_runs: true }
+        Self {
+            follow_runs: true,
+            rpc_options: RpcOptions::default(),
+        }
     }
 }
 
@@ -308,6 +414,9 @@ pub struct WorkflowExecuteUpdateOptions {
     pub update_id: Option<String>,
     /// Headers to include.
     pub header: Option<Header>,
+    /// Controls for the start-update and poll-update RPCs.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for sending a signal to a workflow.
@@ -318,6 +427,9 @@ pub struct WorkflowSignalOptions {
     pub request_id: Option<String>,
     /// Headers to include with the signal.
     pub header: Option<Header>,
+    /// Controls for the signal RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for querying a workflow.
@@ -329,6 +441,9 @@ pub struct WorkflowQueryOptions {
     pub reject_condition: Option<QueryRejectCondition>,
     /// Headers to include with the query.
     pub header: Option<Header>,
+    /// Controls for the query RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for cancelling a workflow.
@@ -341,6 +456,9 @@ pub struct WorkflowCancelOptions {
     pub reason: String,
     /// Request ID for idempotency. If not provided, a UUID will be generated.
     pub request_id: Option<String>,
+    /// Controls for the cancellation RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for terminating a workflow.
@@ -353,12 +471,19 @@ pub struct WorkflowTerminateOptions {
     pub reason: String,
     /// Additional details to include with the termination.
     pub details: Option<Payloads>,
+    /// Controls for the termination RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for describing a workflow.
 #[derive(Debug, Clone, Default, bon::Builder)]
 #[non_exhaustive]
-pub struct WorkflowDescribeOptions {}
+pub struct WorkflowDescribeOptions {
+    /// Controls for the describe RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
+}
 
 /// Default workflow execution retention for a Namespace is 3 days
 const DEFAULT_WORKFLOW_EXECUTION_RETENTION_PERIOD: Duration = Duration::from_secs(60 * 60 * 24 * 3);
@@ -442,6 +567,9 @@ pub struct WorkflowFetchHistoryOptions {
     /// Specifies which kind of events will be retrieved. Defaults to all events.
     #[builder(default = HistoryEventFilterType::AllEvent)]
     pub event_filter_type: HistoryEventFilterType,
+    /// Controls for each history page RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Which lifecycle stage to wait for when starting an update.
@@ -468,6 +596,9 @@ pub struct WorkflowStartUpdateOptions {
     /// The lifecycle stage to wait for before returning the handle.
     #[builder(default)]
     pub wait_for_stage: WorkflowUpdateWaitStage,
+    /// Controls for the start-update RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for listing workflows.
@@ -477,9 +608,16 @@ pub struct WorkflowListOptions {
     /// Maximum number of workflows to return.
     /// If not specified, returns all matching workflows.
     pub limit: Option<usize>,
+    /// Controls for each list page RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
 }
 
 /// Options for counting workflows.
 #[derive(Debug, Clone, Default, bon::Builder)]
 #[non_exhaustive]
-pub struct WorkflowCountOptions {}
+pub struct WorkflowCountOptions {
+    /// Controls for the count RPC.
+    #[builder(default)]
+    pub rpc_options: RpcOptions,
+}

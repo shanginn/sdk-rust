@@ -57,7 +57,7 @@ impl ActivityLoadWf {
     async fn run(ctx: &mut WorkflowContext<Self>, tq: String) -> WorkflowResult<()> {
         let input_str = "yo".to_string();
         let res = ctx
-            .start_activity(
+            .execute_activity(
                 StdActivities::echo,
                 input_str.clone(),
                 ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::Both {
@@ -83,7 +83,7 @@ async fn activity_load() {
 
     let mut starter = CoreWfStarter::new("activity_load");
     starter.sdk_config.max_cached_workflows = CONCURRENCY;
-    starter.sdk_config.activity_task_poller_behavior = PollerBehavior::SimpleMaximum(10);
+    starter.sdk_config.activity_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(10));
     starter.sdk_config.tuner =
         Arc::new(TunerHolder::fixed_size(CONCURRENCY, CONCURRENCY, 100, 100));
     starter.sdk_config.register_activities(StdActivities);
@@ -91,7 +91,7 @@ async fn activity_load() {
     let mut worker = starter.worker().await;
 
     let starting = Instant::now();
-    worker.register_workflow::<ActivityLoadWf>();
+    worker.register_workflow::<ActivityLoadWf>().unwrap();
     join_all((0..CONCURRENCY).map(|i| {
         let worker = &worker;
         let wf_id = format!("activity_load_{i}");
@@ -126,7 +126,7 @@ impl ChunkyActivityWf {
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         let input_str = "yo".to_string();
         let res = ctx
-            .start_activity(
+            .execute_activity(
                 ChunkyActivities::chunky_echo,
                 input_str.clone(),
                 ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
@@ -162,8 +162,10 @@ async fn chunky_activities_resource_based() {
     const WORKFLOWS: usize = 100;
 
     let mut starter = CoreWfStarter::new("chunky_activities_resource_based");
-    starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::SimpleMaximum(10_usize);
-    starter.sdk_config.activity_task_poller_behavior = PollerBehavior::SimpleMaximum(10_usize);
+    starter.sdk_config.workflow_task_poller_behavior =
+        Some(PollerBehavior::SimpleMaximum(10_usize));
+    starter.sdk_config.activity_task_poller_behavior =
+        Some(PollerBehavior::SimpleMaximum(10_usize));
     let mut tuner = ResourceBasedTuner::new(0.7, 0.7);
     tuner
         .with_workflow_slots_options(ResourceSlotOptions::new(
@@ -179,7 +181,7 @@ async fn chunky_activities_resource_based() {
     let mut worker = starter.worker().await;
 
     let starting = Instant::now();
-    worker.register_workflow::<ChunkyActivityWf>();
+    worker.register_workflow::<ChunkyActivityWf>().unwrap();
     join_all((0..WORKFLOWS).map(|i| {
         let worker = &worker;
         let wf_id = format!("chunk_activity_{i}");
@@ -217,7 +219,7 @@ impl WorkflowLoadWf {
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         for _ in 0..5 {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     StdActivities::echo,
                     "hi!".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
@@ -245,12 +247,12 @@ async fn workflow_load() {
     let rt = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
     let mut starter = CoreWfStarter::new_with_runtime("workflow_load", rt);
     starter.sdk_config.max_cached_workflows = 200;
-    starter.sdk_config.activity_task_poller_behavior = PollerBehavior::SimpleMaximum(10);
+    starter.sdk_config.activity_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(10));
     starter.sdk_config.tuner = Arc::new(TunerHolder::fixed_size(5, 100, 100, 100));
     starter.sdk_config.register_activities(StdActivities);
     let task_queue = starter.get_task_queue().to_owned();
     let mut worker = starter.worker().await;
-    worker.register_workflow::<WorkflowLoadWf>();
+    worker.register_workflow::<WorkflowLoadWf>().unwrap();
 
     let mut workflow_handles = vec![];
     for i in 0..num_workflows {
@@ -304,7 +306,7 @@ async fn evict_while_la_running_no_interference() {
     let task_queue = starter.get_task_queue().to_owned();
     let mut worker = starter.worker().await;
 
-    worker.register_workflow::<LaProblemWorkflow>();
+    worker.register_workflow::<LaProblemWorkflow>().unwrap();
 
     let client = starter.get_client().await;
     let subfs = FuturesUnordered::new();
@@ -373,7 +375,9 @@ async fn can_paginate_long_history() {
     starter.sdk_config.max_cached_workflows = 0;
 
     let mut worker = starter.worker().await;
-    worker.register_workflow::<ManyParallelTimersLonghistWf>();
+    worker
+        .register_workflow::<ManyParallelTimersLonghistWf>()
+        .unwrap();
     let task_queue = starter.get_task_queue().to_owned();
     let handle = worker
         .submit_workflow(
@@ -431,7 +435,7 @@ impl PollerLoadWf {
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         for _ in 0..5 {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     JitteryActivities::jittery_echo,
                     "hi!".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
@@ -454,21 +458,21 @@ async fn poller_autoscaling_basic_loadtest() {
     let mut starter = CoreWfStarter::new("poller_load");
     starter.sdk_config.max_cached_workflows = 5000;
     starter.sdk_config.tuner = Arc::new(TunerHolder::fixed_size(1000, 1000, 100, 1));
-    starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::Autoscaling {
+    starter.sdk_config.workflow_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
-    starter.sdk_config.activity_task_poller_behavior = PollerBehavior::Autoscaling {
+    });
+    starter.sdk_config.activity_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
+    });
 
     starter.sdk_config.register_activities(JitteryActivities);
     let mut worker = starter.worker().await;
     let shutdown_handle = worker.inner_mut().shutdown_handle();
-    worker.register_workflow::<PollerLoadWf>();
+    worker.register_workflow::<PollerLoadWf>().unwrap();
     let client = starter.get_client().await;
 
     let task_queue = starter.get_task_queue().to_owned();

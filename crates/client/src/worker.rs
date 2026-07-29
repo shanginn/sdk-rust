@@ -8,14 +8,21 @@ use std::{
         HashMap,
         hash_map::Entry::{Occupied, Vacant},
     },
-    sync::Arc,
+    future::Future,
+    sync::{Arc, Weak},
 };
 use temporalio_common::{
-    protos::temporal::api::{
-        worker::v1::WorkerHeartbeat, workflowservice::v1::PollWorkflowTaskQueueResponse,
+    protos::{
+        TaskToken,
+        temporal::api::{
+            worker::v1::WorkerHeartbeat,
+            workflowservice::v1::{DescribeNamespaceResponse, PollWorkflowTaskQueueResponse},
+        },
     },
     worker::{WorkerDeploymentOptions, WorkerTaskTypes},
 };
+use tokio::sync::OnceCell;
+use tonic::Code;
 use uuid::Uuid;
 
 /// This trait represents a slot reserved for processing a WFT by a worker.
@@ -80,6 +87,8 @@ struct ClientWorkerSetImpl {
     all_workers: HashMap<Uuid, Arc<dyn ClientWorker + Send + Sync>>,
     /// Maps namespace to shared worker for worker heartbeating
     shared_worker: HashMap<String, Box<dyn SharedNamespaceWorkerTrait + Send + Sync>>,
+    // Avoid retaining namespace limits and capabilities after the last worker using them is gone.
+    namespace_descriptions: HashMap<String, Weak<NamespaceDescriptionSource>>,
 }
 
 impl ClientWorkerSetImpl {
@@ -89,7 +98,23 @@ impl ClientWorkerSetImpl {
             slot_providers: Default::default(),
             all_workers: Default::default(),
             shared_worker: Default::default(),
+            namespace_descriptions: Default::default(),
         }
+    }
+
+    fn namespace_description_source(&mut self, namespace: &str) -> Arc<NamespaceDescriptionSource> {
+        if let Some(description) = self
+            .namespace_descriptions
+            .get(namespace)
+            .and_then(Weak::upgrade)
+        {
+            return description;
+        }
+
+        let description = Arc::new(NamespaceDescriptionSource::unresolved());
+        self.namespace_descriptions
+            .insert(namespace.to_owned(), Arc::downgrade(&description));
+        description
     }
 
     fn try_reserve_wft_slot(
@@ -117,6 +142,12 @@ impl ClientWorkerSetImpl {
             }
         }
         None
+    }
+
+    fn worker_control_task_queue_enabled(&self, namespace: &str) -> bool {
+        self.shared_worker
+            .get(namespace)
+            .is_some_and(|worker| worker.worker_control_task_queue_enabled())
     }
 
     fn worker_ids_in_selection_order(worker_list: &[&RegisteredWorkerInfo]) -> Vec<Uuid> {
@@ -194,7 +225,13 @@ impl ClientWorkerSetImpl {
                     v.insert(shared_worker)
                 }
             };
-            shared_worker.register_callback(worker_instance_key, heartbeat_callback);
+            shared_worker.register_callback(
+                worker_instance_key,
+                WorkerCallbacks {
+                    heartbeat: heartbeat_callback,
+                    cancel_activity: worker.cancel_activity_callback(),
+                },
+            );
         }
 
         let worker_info =
@@ -277,22 +314,76 @@ impl ClientWorkerSetImpl {
     }
 }
 
+/// A connection-scoped source for a namespace description shared by all workers in that namespace.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct NamespaceDescriptionSource {
+    description: OnceCell<DescribeNamespaceResponse>,
+}
+
+impl NamespaceDescriptionSource {
+    /// Construct a source whose description has not yet been resolved.
+    pub fn unresolved() -> Self {
+        Self {
+            description: OnceCell::new(),
+        }
+    }
+
+    /// Construct a source whose description has already been resolved.
+    pub fn resolved(description: DescribeNamespaceResponse) -> Self {
+        Self {
+            description: OnceCell::new_with(Some(description)),
+        }
+    }
+
+    /// Resolve the namespace description once, allowing concurrent callers to await the same RPC.
+    pub async fn resolve<F, Fut>(
+        &self,
+        fetch: F,
+    ) -> Result<&DescribeNamespaceResponse, tonic::Status>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<DescribeNamespaceResponse, tonic::Status>>,
+    {
+        self.description
+            .get_or_try_init(|| async {
+                match fetch().await {
+                    Err(status) if status.code() == Code::Unimplemented => {
+                        Ok(DescribeNamespaceResponse::default())
+                    }
+                    result => result,
+                }
+            })
+            .await
+    }
+
+    /// Return the resolved namespace description, if resolution has completed successfully.
+    pub fn get(&self) -> Option<&DescribeNamespaceResponse> {
+        self.description.get()
+    }
+}
+
 /// This trait represents a shared namespace worker that sends worker heartbeats and
 /// receives worker commands.
 pub trait SharedNamespaceWorkerTrait {
     /// Namespace that the shared namespace worker is connected to.
     fn namespace(&self) -> String;
 
-    /// Registers a heartbeat callback.
-    fn register_callback(&self, worker_instance_key: Uuid, heartbeat_callback: HeartbeatCallback);
+    /// Registers worker callbacks.
+    fn register_callback(&self, worker_instance_key: Uuid, callbacks: WorkerCallbacks);
 
-    /// Unregisters a heartbeat callback. Returns the callback removed, as well as a bool that
+    /// Unregisters worker callbacks. Returns the callbacks removed, as well as a bool that
     /// indicates if there are no remaining callbacks in the SharedNamespaceWorker, indicating
     /// the shared worker itself can be shut down.
-    fn unregister_callback(&self, worker_instance_key: Uuid) -> (Option<HeartbeatCallback>, bool);
+    fn unregister_callback(&self, worker_instance_key: Uuid) -> (Option<WorkerCallbacks>, bool);
 
     /// Returns the number of workers registered to this shared worker.
     fn num_workers(&self) -> usize;
+
+    /// Returns whether this shared worker is polling the worker control task queue.
+    fn worker_control_task_queue_enabled(&self) -> bool {
+        false
+    }
 }
 
 /// Enables local workers to make themselves visible to a shared client instance.
@@ -318,6 +409,14 @@ impl ClientWorkerSet {
             worker_grouping_key: Uuid::new_v4(),
             worker_manager: RwLock::new(ClientWorkerSetImpl::new()),
         }
+    }
+
+    /// Return the shared namespace description source for this connection and namespace.
+    #[doc(hidden)]
+    pub fn namespace_description_source(&self, namespace: &str) -> Arc<NamespaceDescriptionSource> {
+        self.worker_manager
+            .write()
+            .namespace_description_source(namespace)
     }
 
     /// Try to reserve a compatible processing slot in any of the registered workers.
@@ -368,6 +467,13 @@ impl ClientWorkerSet {
         self.worker_grouping_key
     }
 
+    /// Returns whether the shared worker for `namespace` is polling the worker control task queue.
+    pub fn worker_control_task_queue_enabled(&self, namespace: &str) -> bool {
+        self.worker_manager
+            .read()
+            .worker_control_task_queue_enabled(namespace)
+    }
+
     #[cfg(test)]
     /// Returns (num_providers, num_buckets), where a bucket key is namespace+task_queue.
     /// There is only one provider per bucket so `num_providers` should be equal to `num_buckets`.
@@ -392,6 +498,17 @@ impl std::fmt::Debug for ClientWorkerSet {
 
 /// Contains a worker heartbeat callback, wrapped for mocking
 pub type HeartbeatCallback = Arc<dyn Fn() -> WorkerHeartbeat + Send + Sync>;
+
+/// Callback to cancel an activity by task token. Returns true if the activity was found.
+pub type CancelActivityCallback = Arc<dyn Fn(TaskToken) -> bool + Send + Sync>;
+
+/// Bundles all per-worker callbacks registered with the SharedNamespaceWorker.
+pub struct WorkerCallbacks {
+    /// Callback to collect heartbeat data from the worker.
+    pub heartbeat: HeartbeatCallback,
+    /// Callback to cancel an activity by task token.
+    pub cancel_activity: Option<CancelActivityCallback>,
+}
 
 /// Represents a complete worker that can handle both slot management
 /// and worker heartbeat functionality.
@@ -423,6 +540,9 @@ pub trait ClientWorker: Send + Sync {
     /// Returns the heartbeat callback that can be used to get WorkerHeartbeat data.
     fn heartbeat_callback(&self) -> Option<HeartbeatCallback>;
 
+    /// Returns a callback that can cancel an activity by task token.
+    fn cancel_activity_callback(&self) -> Option<CancelActivityCallback>;
+
     /// Creates a new worker that implements the [SharedNamespaceWorkerTrait]
     fn new_shared_namespace_worker(
         &self,
@@ -435,6 +555,55 @@ pub trait ClientWorker: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn namespace_description_source_resolves_once() {
+        let source = NamespaceDescriptionSource::unresolved();
+        let calls = AtomicUsize::new(0);
+
+        let first = source.resolve(|| async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok(DescribeNamespaceResponse::default())
+        });
+        let second = source.resolve(|| async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(DescribeNamespaceResponse::default())
+        });
+
+        let (first, second) = tokio::join!(first, second);
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn namespace_description_source_resolves_unimplemented_as_default() {
+        let source = NamespaceDescriptionSource::unresolved();
+
+        let description = source
+            .resolve(|| async { Err(tonic::Status::unimplemented("unsupported")) })
+            .await
+            .unwrap();
+
+        assert_eq!(description, &DescribeNamespaceResponse::default());
+    }
+
+    #[test]
+    fn namespace_description_sources_are_scoped_by_namespace() {
+        let workers = ClientWorkerSet::new();
+        let first = workers.namespace_description_source("first");
+
+        assert!(Arc::ptr_eq(
+            &first,
+            &workers.namespace_description_source("first")
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &workers.namespace_description_source("second")
+        ));
+    }
 
     fn new_mock_slot(with_error: bool) -> Box<MockSlot> {
         let mut mock_slot = MockSlot::new();
@@ -713,7 +882,8 @@ mod tests {
 
     struct MockSharedNamespaceWorker {
         namespace: String,
-        callbacks: Arc<RwLock<HashMap<Uuid, HeartbeatCallback>>>,
+        callbacks: Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
+        worker_control_task_queue_enabled: bool,
     }
 
     impl std::fmt::Debug for MockSharedNamespaceWorker {
@@ -730,7 +900,13 @@ mod tests {
             Self {
                 namespace,
                 callbacks: Arc::new(RwLock::new(HashMap::new())),
+                worker_control_task_queue_enabled: false,
             }
+        }
+
+        fn with_worker_control_task_queue_enabled(mut self) -> Self {
+            self.worker_control_task_queue_enabled = true;
+            self
         }
     }
 
@@ -739,20 +915,16 @@ mod tests {
             self.namespace.clone()
         }
 
-        fn register_callback(
-            &self,
-            worker_instance_key: Uuid,
-            heartbeat_callback: HeartbeatCallback,
-        ) {
+        fn register_callback(&self, worker_instance_key: Uuid, callbacks: WorkerCallbacks) {
             self.callbacks
                 .write()
-                .insert(worker_instance_key, heartbeat_callback);
+                .insert(worker_instance_key, callbacks);
         }
 
         fn unregister_callback(
             &self,
             worker_instance_key: Uuid,
-        ) -> (Option<HeartbeatCallback>, bool) {
+        ) -> (Option<WorkerCallbacks>, bool) {
             let mut callbacks = self.callbacks.write();
             let callback = callbacks.remove(&worker_instance_key);
             let is_empty = callbacks.is_empty();
@@ -762,6 +934,29 @@ mod tests {
         fn num_workers(&self) -> usize {
             self.callbacks.read().len()
         }
+
+        fn worker_control_task_queue_enabled(&self) -> bool {
+            self.worker_control_task_queue_enabled
+        }
+    }
+
+    #[test]
+    fn worker_control_task_queue_enabled_reflects_shared_worker() {
+        let manager = ClientWorkerSet::new();
+        let namespace = "test_namespace";
+
+        assert!(!manager.worker_control_task_queue_enabled(namespace));
+
+        manager.worker_manager.write().shared_worker.insert(
+            namespace.to_string(),
+            Box::new(
+                MockSharedNamespaceWorker::new(namespace.to_string())
+                    .with_worker_control_task_queue_enabled(),
+            ),
+        );
+
+        assert!(manager.worker_control_task_queue_enabled(namespace));
+        assert!(!manager.worker_control_task_queue_enabled("other_namespace"));
     }
 
     fn new_mock_provider_with_heartbeat(
@@ -805,6 +1000,9 @@ mod tests {
             mock_provider
                 .expect_heartbeat_callback()
                 .returning(|| Some(Arc::new(WorkerHeartbeat::default)));
+            mock_provider
+                .expect_cancel_activity_callback()
+                .returning(|| None);
 
             let namespace_clone = namespace.clone();
             mock_provider

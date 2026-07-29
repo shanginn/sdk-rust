@@ -99,7 +99,7 @@ async fn parallel_workflows_same_queue() {
     starter.sdk_config.task_types = WorkerTaskTypes::workflow_only();
     let mut core = starter.worker().await;
 
-    core.register_workflow::<ParallelWorkflowsWf>();
+    core.register_workflow::<ParallelWorkflowsWf>().unwrap();
     let task_queue = starter.get_task_queue().to_owned();
     for i in 0..25 {
         core.submit_workflow(
@@ -388,7 +388,8 @@ async fn wft_timeout_doesnt_create_unsolvable_autocomplete() {
     // Test needs eviction on and a short timeout
     wf_starter.sdk_config.max_cached_workflows = 0_usize;
     wf_starter.sdk_config.tuner = Arc::new(TunerHolder::fixed_size(1, 1, 1, 1));
-    wf_starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::SimpleMaximum(1_usize);
+    wf_starter.sdk_config.workflow_task_poller_behavior =
+        Some(PollerBehavior::SimpleMaximum(1_usize));
     wf_starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
     let core = wf_starter.get_worker().await;
     let client = wf_starter.get_client().await;
@@ -500,13 +501,12 @@ impl SlowCompletesWf {
     #[run]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         for _ in 0..3 {
-            ctx.start_activity(
+            ctx.execute_activity(
                 StdActivities::echo,
                 "hi!".to_string(),
                 ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
             ctx.timer(Duration::from_secs(1)).await;
         }
         Ok(())
@@ -523,7 +523,7 @@ async fn slow_completes_with_small_cache() {
 
     worker.register_activities(StdActivities);
 
-    worker.register_workflow::<SlowCompletesWf>();
+    worker.register_workflow::<SlowCompletesWf>().unwrap();
     let task_queue = starter.get_task_queue().to_owned();
     for i in 0..20 {
         worker
@@ -838,7 +838,7 @@ async fn nondeterminism_errors_fail_workflow_when_configured_to(
         }
     }
 
-    worker.register_workflow::<NondeterminismTimerWf>();
+    worker.register_workflow::<NondeterminismTimerWf>().unwrap();
     let client = starter.get_client().await;
     let core_worker = worker.core_worker();
     starter.start_with_worker(wf_name, &mut worker).await;
@@ -876,18 +876,19 @@ async fn nondeterminism_errors_fail_workflow_when_configured_to(
     impl NondeterminismActivityWf {
         #[run(name = NONDETERMINISM_WF_NAME)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-            ctx.start_activity(
+            ctx.execute_activity(
                 StdActivities::echo,
                 "hi".to_owned(),
                 ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
             Ok(())
         }
     }
 
-    worker.register_workflow::<NondeterminismActivityWf>();
+    worker
+        .register_workflow::<NondeterminismActivityWf>()
+        .unwrap();
     // We need to generate a task so that we'll encounter the error (first avoid WFT timeout)
     WorkflowService::reset_sticky_task_queue(
         &mut client.clone(),
@@ -948,7 +949,7 @@ async fn history_out_of_order_on_restart() {
     impl HistoryOutOfOrderWf1 {
         #[run(name = HISTORY_OUT_OF_ORDER_WF_NAME)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-            ctx.start_local_activity(
+            ctx.execute_local_activity(
                 StdActivities::echo,
                 "hi".to_string(),
                 LocalActivityOptions {
@@ -956,15 +957,13 @@ async fn history_out_of_order_on_restart() {
                     ..Default::default()
                 },
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            ctx.start_activity(
+            .await?;
+            ctx.execute_activity(
                 StdActivities::echo,
                 "hi".to_string(),
                 ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
             ctx.state(|wf| wf.hit_sleep.notify_one());
             ctx.timer(Duration::from_secs(5)).await;
             Ok(())
@@ -979,7 +978,7 @@ async fn history_out_of_order_on_restart() {
     impl HistoryOutOfOrderWf2 {
         #[run(name = HISTORY_OUT_OF_ORDER_WF_NAME)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-            ctx.start_local_activity(
+            ctx.execute_local_activity(
                 StdActivities::echo,
                 "hi".to_string(),
                 LocalActivityOptions {
@@ -987,17 +986,15 @@ async fn history_out_of_order_on_restart() {
                     ..Default::default()
                 },
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
             // Timer is added after restarting workflow
             ctx.timer(Duration::from_secs(1)).await;
-            ctx.start_activity(
+            ctx.execute_activity(
                 StdActivities::echo,
                 "hi".to_string(),
                 ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            .await?;
             ctx.timer(Duration::from_secs(2)).await;
             Ok(())
         }
@@ -1005,10 +1002,12 @@ async fn history_out_of_order_on_restart() {
 
     worker.register_activities(StdActivities);
     worker2.register_activities(StdActivities);
-    worker.register_workflow_with_factory(move || HistoryOutOfOrderWf1 {
-        hit_sleep: hit_sleep_clone1.clone(),
-    });
-    worker2.register_workflow::<HistoryOutOfOrderWf2>();
+    worker
+        .register_workflow_with_factory(move || HistoryOutOfOrderWf1 {
+            hit_sleep: hit_sleep_clone1.clone(),
+        })
+        .unwrap();
+    worker2.register_workflow::<HistoryOutOfOrderWf2>().unwrap();
     let task_queue = starter.get_task_queue().to_owned();
     worker
         .submit_workflow(
@@ -1085,7 +1084,7 @@ async fn pass_timer_summary_to_metadata() {
     }
 
     let mut worker = mock_sdk_cfg(mock_cfg, |_| {});
-    worker.register_workflow::<PassTimerSummaryWf>();
+    worker.register_workflow::<PassTimerSummaryWf>().unwrap();
     worker
         .submit_wf(
             DEFAULT_WORKFLOW_TYPE.to_owned(),

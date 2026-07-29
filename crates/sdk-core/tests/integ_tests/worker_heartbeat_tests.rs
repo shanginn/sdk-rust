@@ -71,6 +71,7 @@ fn to_system_time(ts: Timestamp) -> SystemTime {
     UNIX_EPOCH + Duration::new(ts.seconds as u64, ts.nanos as u32)
 }
 
+#[allow(deprecated)]
 async fn list_worker_heartbeats(client: &Client, query: impl Into<String>) -> Vec<WorkerHeartbeat> {
     let mut raw_client = client.clone();
     let response = WorkflowService::list_workers(
@@ -80,6 +81,7 @@ async fn list_worker_heartbeats(client: &Client, query: impl Into<String>) -> Ve
             page_size: 200,
             next_page_token: Vec::new(),
             query: query.into(),
+            include_system_workers: false,
         }
         .into_request(),
     )
@@ -199,7 +201,7 @@ async fn docker_worker_heartbeat_basic(#[values("otel", "prom", "no_metrics")] b
         #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     NotifyActivities::pass_fail_act,
                     "pass".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
@@ -209,7 +211,7 @@ async fn docker_worker_heartbeat_basic(#[values("otel", "prom", "no_metrics")] b
         }
     }
 
-    worker.register_workflow::<HeartbeatBasicWf>();
+    worker.register_workflow::<HeartbeatBasicWf>().unwrap();
 
     starter
         .start_with_worker(HeartbeatBasicWf::name(), &mut worker)
@@ -231,6 +233,7 @@ async fn docker_worker_heartbeat_basic(#[values("otel", "prom", "no_metrics")] b
                 page_size: 100,
                 next_page_token: Vec::new(),
                 query: String::new(),
+                include_system_workers: false,
             }
             .into_request(),
         )
@@ -271,6 +274,7 @@ async fn docker_worker_heartbeat_basic(#[values("otel", "prom", "no_metrics")] b
                             page_size: 100,
                             next_page_token: Vec::new(),
                             query: String::new(),
+                            include_system_workers: false,
                         }
                         .into_request(),
                     )
@@ -347,16 +351,16 @@ async fn docker_worker_heartbeat_tuner() {
     tuner
         .with_workflow_slots_options(ResourceSlotOptions::new(2, 10, Duration::from_millis(0)))
         .with_activity_slots_options(ResourceSlotOptions::new(5, 10, Duration::from_millis(50)));
-    starter.sdk_config.workflow_task_poller_behavior = PollerBehavior::Autoscaling {
+    starter.sdk_config.workflow_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
-    starter.sdk_config.nexus_task_poller_behavior = PollerBehavior::Autoscaling {
+    });
+    starter.sdk_config.nexus_task_poller_behavior = Some(PollerBehavior::Autoscaling {
         minimum: 1,
         maximum: 200,
         initial: 5,
-    };
+    });
     starter.sdk_config.tuner = Arc::new(tuner);
     starter.sdk_config.register_activities(StdActivities);
     let mut worker = starter.worker().await;
@@ -372,7 +376,7 @@ async fn docker_worker_heartbeat_tuner() {
         #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     StdActivities::echo,
                     "pass".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(1)),
@@ -382,7 +386,7 @@ async fn docker_worker_heartbeat_tuner() {
         }
     }
 
-    worker.register_workflow::<HeartbeatTunerWf>();
+    worker.register_workflow::<HeartbeatTunerWf>().unwrap();
 
     starter
         .start_with_worker(HeartbeatTunerWf::name(), &mut worker)
@@ -398,6 +402,7 @@ async fn docker_worker_heartbeat_tuner() {
             page_size: 100,
             next_page_token: Vec::new(),
             query: String::new(),
+            include_system_workers: false,
         }
         .into_request(),
     )
@@ -657,7 +662,7 @@ async fn worker_heartbeat_sticky_cache_miss() {
         #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>, wf_marker: String) -> WorkflowResult<()> {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     StickyCacheActivities::sticky_cache_history_act,
                     wf_marker.clone(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
@@ -668,7 +673,7 @@ async fn worker_heartbeat_sticky_cache_miss() {
         }
     }
 
-    worker.register_workflow::<StickyCacheMissWf>();
+    worker.register_workflow::<StickyCacheMissWf>().unwrap();
 
     let wf1_id = format!("{wf_name}_wf1");
     let wf2_id = format!("{wf_name}_wf2");
@@ -771,11 +776,11 @@ async fn worker_heartbeat_multiple_workers() {
     }
 
     let mut worker_a = starter.worker().await;
-    worker_a.register_workflow::<MultiWorkersWf>();
+    worker_a.register_workflow::<MultiWorkersWf>().unwrap();
 
     let mut starter_b = starter.clone_no_worker();
     let mut worker_b = starter_b.worker().await;
-    worker_b.register_workflow::<MultiWorkersWf>();
+    worker_b.register_workflow::<MultiWorkersWf>().unwrap();
 
     let worker_a_key = worker_a.worker_instance_key().to_string();
     let worker_b_key = worker_b.worker_instance_key().to_string();
@@ -898,7 +903,7 @@ async fn worker_heartbeat_failure_metrics() {
         #[run]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     FailingActivities::failing_act,
                     "boom".to_string(),
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
@@ -928,7 +933,7 @@ async fn worker_heartbeat_failure_metrics() {
         }
     }
 
-    worker.register_workflow::<FailureMetricsWf>();
+    worker.register_workflow::<FailureMetricsWf>().unwrap();
 
     let worker_key = worker_instance_key.to_string();
     let task_queue = starter.get_task_queue().to_owned();
@@ -974,6 +979,7 @@ async fn worker_heartbeat_failure_metrics() {
         eventually(
             || async {
                 let heartbeats = list_worker_heartbeats(&client, query.clone()).await;
+                #[allow(deprecated)]
                 let heartbeat = heartbeats
                     .into_iter()
                     .find(|hb| hb.worker_instance_key == worker_key)
@@ -1039,7 +1045,7 @@ async fn worker_heartbeat_no_runtime_heartbeat() {
         #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     StdActivities::echo,
                     "pass".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(1)),
@@ -1049,7 +1055,7 @@ async fn worker_heartbeat_no_runtime_heartbeat() {
         }
     }
 
-    worker.register_workflow::<NoRuntimeHeartbeatWf>();
+    worker.register_workflow::<NoRuntimeHeartbeatWf>().unwrap();
 
     starter
         .start_with_worker(NoRuntimeHeartbeatWf::name(), &mut worker)
@@ -1065,6 +1071,7 @@ async fn worker_heartbeat_no_runtime_heartbeat() {
             page_size: 100,
             next_page_token: Vec::new(),
             query: String::new(),
+            include_system_workers: false,
         }
         .into_request(),
     )
@@ -1109,7 +1116,7 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
         #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
-                .start_activity(
+                .execute_activity(
                     StdActivities::echo,
                     "pass".to_string(),
                     ActivityOptions::start_to_close_timeout(Duration::from_secs(1)),
@@ -1119,7 +1126,9 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
         }
     }
 
-    worker.register_workflow::<SkipClientWorkerSetCheckWf>();
+    worker
+        .register_workflow::<SkipClientWorkerSetCheckWf>()
+        .unwrap();
 
     starter
         .start_with_worker(SkipClientWorkerSetCheckWf::name(), &mut worker)
@@ -1135,6 +1144,7 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
             page_size: 100,
             next_page_token: Vec::new(),
             query: String::new(),
+            include_system_workers: false,
         }
         .into_request(),
     )

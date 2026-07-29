@@ -4,10 +4,12 @@ use crate::{
     worker::{
         ActivitySlotKind, NamespaceCapabilities, NexusSlotKind, PollerBehavior, SlotKind,
         WFTPollerShared, WorkflowSlotKind,
-        client::{PollActivityOptions, PollOptions, PollWorkflowOptions, WorkerClient},
+        client::{
+            PollActivityOptions, PollNexusOptions, PollOptions, PollWorkflowOptions, WorkerClient,
+        },
     },
 };
-use backoff::{SystemClock, backoff::Backoff, exponential::ExponentialBackoff};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use crossbeam_utils::atomic::AtomicCell;
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use std::{
@@ -21,7 +23,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use temporalio_client::{
-    ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT, request_extensions::NoRetryOnMatching,
+    ERROR_RETURNED_DUE_TO_SHORT_CIRCUIT, jittered, request_extensions::NoRetryOnMatching,
 };
 use temporalio_common::protos::temporal::api::{
     taskqueue::v1::PollerScalingDecision,
@@ -41,6 +43,22 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tracing::Instrument;
+
+// Mirror the retry client's `RetryOptions::task_poll_retry_policy` and
+// `throttle_retry_policy` so poller autoscaling backs off on the same schedule.
+// Jitter is applied via `jittered` rather than backon's `with_jitter` to keep the
+// symmetric +/- factor behavior the retry client uses.
+const POLL_BACKOFF_RANDOMIZATION: f64 = 0.2;
+const TASK_POLL_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_millis(200))
+    .with_factor(2.0)
+    .with_max_delay(Duration::from_secs(10))
+    .without_max_times();
+const THROTTLE_POLL_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_secs(1))
+    .with_factor(2.0)
+    .with_max_delay(Duration::from_secs(10))
+    .without_max_times();
 
 type PollReceiver<T, SK> =
     Mutex<UnboundedReceiver<pollers::Result<(T, OwnedMeteredSemPermit<SK>)>>>;
@@ -248,8 +266,8 @@ impl LongPollBuffer<PollNexusTaskQueueResponse, NexusSlotKind> {
         shutdown: CancellationToken,
         num_pollers_handler: Option<impl Fn(usize) + Send + Sync + 'static>,
         last_successful_poll_time: Arc<AtomicCell<Option<SystemTime>>>,
-        send_heartbeat: bool,
         capabilities: Arc<NamespaceCapabilities>,
+        worker_commands_queue: bool,
     ) -> Self {
         let no_retry = if matches!(poller_behavior, PollerBehavior::Autoscaling { .. }) {
             Some(NoRetryOnMatching {
@@ -269,7 +287,9 @@ impl LongPollBuffer<PollNexusTaskQueueResponse, NexusSlotKind> {
                             no_retry,
                             timeout_override,
                         },
-                        send_heartbeat,
+                        PollNexusOptions {
+                            worker_commands_queue,
+                        },
                     )
                     .await
             }
@@ -530,28 +550,8 @@ where
             ingested_last_period: Default::default(),
             scale_up_allowed: AtomicBool::new(true),
             last_successful_poll_time,
-            exponential_backoff: parking_lot::Mutex::new(ExponentialBackoff {
-                // Copied from RetryOptions::task_poll_retry_policy()
-                current_interval: Duration::from_millis(200),
-                initial_interval: Duration::from_millis(200),
-                randomization_factor: 0.2,
-                multiplier: 2.0,
-                max_interval: Duration::from_secs(10),
-                max_elapsed_time: None,
-                clock: SystemClock::default(),
-                start_time: std::time::Instant::now(),
-            }),
-            resource_exhausted_backoff: parking_lot::Mutex::new(ExponentialBackoff {
-                // Copied from RetryOptions::throttle_retry_policy()
-                current_interval: Duration::from_secs(1),
-                initial_interval: Duration::from_secs(1),
-                randomization_factor: 0.2,
-                multiplier: 2.0,
-                max_interval: Duration::from_secs(10),
-                max_elapsed_time: None,
-                clock: SystemClock::default(),
-                start_time: std::time::Instant::now(),
-            }),
+            exponential_backoff: parking_lot::Mutex::new(TASK_POLL_BACKOFF.build()),
+            resource_exhausted_backoff: parking_lot::Mutex::new(THROTTLE_POLL_BACKOFF.build()),
         });
         let rhc = report_handle.clone();
         let ingestor_task = if behavior.is_autoscaling() {
@@ -618,8 +618,8 @@ struct PollScalerReportHandle {
     last_successful_poll_time: Arc<AtomicCell<Option<SystemTime>>>,
 
     // Exponential backoff for normal errors and resource exhausted errors
-    exponential_backoff: parking_lot::Mutex<ExponentialBackoff<SystemClock>>,
-    resource_exhausted_backoff: parking_lot::Mutex<ExponentialBackoff<SystemClock>>,
+    exponential_backoff: parking_lot::Mutex<backon::ExponentialBackoff>,
+    resource_exhausted_backoff: parking_lot::Mutex<backon::ExponentialBackoff>,
 }
 
 impl PollScalerReportHandle {
@@ -636,8 +636,8 @@ impl PollScalerReportHandle {
                     .store(Some(SystemTime::now()));
 
                 // Reset backoff on successful poll
-                self.exponential_backoff.lock().reset();
-                self.resource_exhausted_backoff.lock().reset();
+                *self.exponential_backoff.lock() = TASK_POLL_BACKOFF.build();
+                *self.resource_exhausted_backoff.lock() = THROTTLE_POLL_BACKOFF.build();
 
                 if let PollerBehavior::SimpleMaximum(_) = self.behavior {
                     // We don't do auto-scaling with the simple max
@@ -674,9 +674,17 @@ impl PollScalerReportHandle {
             Err(e) => {
                 if matches!(self.behavior, PollerBehavior::Autoscaling { .. }) {
                     // Follow the same backoff logic as the retry client
-                    let mut backoff_duration = self.exponential_backoff.lock().next_backoff();
+                    let mut backoff_duration = self
+                        .exponential_backoff
+                        .lock()
+                        .next()
+                        .map(|d| jittered(d, POLL_BACKOFF_RANDOMIZATION));
                     if e.code() == Code::ResourceExhausted {
-                        backoff_duration = self.resource_exhausted_backoff.lock().next_backoff();
+                        backoff_duration = self
+                            .resource_exhausted_backoff
+                            .lock()
+                            .next()
+                            .map(|d| jittered(d, POLL_BACKOFF_RANDOMIZATION));
                     };
 
                     // Only propagate errors out if they weren't because of the short-circuiting
@@ -856,6 +864,7 @@ mod tests {
     use futures_util::FutureExt;
     use rstest::rstest;
     use std::time::Duration;
+    use temporalio_common::protos::temporal::api::namespace::v1::namespace_info::Capabilities;
     use tokio::{select, sync::Notify};
 
     #[tokio::test]
@@ -884,10 +893,7 @@ mod tests {
                 wft_poller_shared: Some(Arc::new(WFTPollerShared::new(Some(10)))),
             },
             Arc::new(AtomicCell::new(None)),
-            Arc::new(NamespaceCapabilities {
-                graceful_poll_shutdown: AtomicBool::new(false),
-                poller_autoscaling: AtomicBool::new(false),
-            }),
+            Arc::new(NamespaceCapabilities::default()),
         );
 
         // Poll a bunch of times, "interrupting" it each time, we should only actually have polled
@@ -944,10 +950,7 @@ mod tests {
                 wft_poller_shared: Some(Arc::new(WFTPollerShared::new(Some(1)))),
             },
             Arc::new(AtomicCell::new(None)),
-            Arc::new(NamespaceCapabilities {
-                graceful_poll_shutdown: AtomicBool::new(false),
-                poller_autoscaling: AtomicBool::new(false),
-            }),
+            Arc::new(NamespaceCapabilities::default()),
         );
 
         // Should not see error, unwraps should get empty response
@@ -1024,10 +1027,7 @@ mod tests {
                 wft_poller_shared: Some(Arc::new(WFTPollerShared::new(Some(10)))),
             },
             Arc::new(AtomicCell::new(None)),
-            Arc::new(NamespaceCapabilities {
-                graceful_poll_shutdown: AtomicBool::new(false),
-                poller_autoscaling: AtomicBool::new(false),
-            }),
+            Arc::new(NamespaceCapabilities::default()),
         );
 
         let first_task = pb.poll().await.expect("Should get first task");
@@ -1133,10 +1133,7 @@ mod tests {
                 wft_poller_shared: Some(Arc::new(WFTPollerShared::new(Some(10)))),
             },
             Arc::new(AtomicCell::new(None)),
-            Arc::new(NamespaceCapabilities {
-                graceful_poll_shutdown: AtomicBool::new(false),
-                poller_autoscaling: AtomicBool::new(false),
-            }),
+            Arc::new(NamespaceCapabilities::default()),
         ));
 
         // Trigger the first poll to initialize and get the scaling decision
@@ -1217,10 +1214,10 @@ mod tests {
                 wft_poller_shared: None,
             },
             Arc::new(AtomicCell::new(None)),
-            Arc::new(NamespaceCapabilities {
-                graceful_poll_shutdown: AtomicBool::new(graceful),
-                poller_autoscaling: AtomicBool::new(false),
-            }),
+            Arc::new(NamespaceCapabilities::resolved(Capabilities {
+                worker_poll_complete_on_shutdown: graceful,
+                ..Default::default()
+            })),
         );
 
         let first = pb.poll().await.unwrap().unwrap();
@@ -1272,10 +1269,10 @@ mod tests {
             min: minimum,
             target: AtomicUsize::new(10),
             ever_saw_scaling_decision: AtomicBool::new(false),
-            capabilities: Arc::new(NamespaceCapabilities {
-                graceful_poll_shutdown: AtomicBool::new(false),
-                poller_autoscaling: AtomicBool::new(supports_autoscaling),
-            }),
+            capabilities: Arc::new(NamespaceCapabilities::resolved(Capabilities {
+                poller_autoscaling: supports_autoscaling,
+                ..Default::default()
+            })),
             behavior: PollerBehavior::Autoscaling {
                 minimum,
                 maximum: 10,
@@ -1285,8 +1282,8 @@ mod tests {
             ingested_last_period: Default::default(),
             scale_up_allowed: AtomicBool::new(true),
             last_successful_poll_time: Arc::new(AtomicCell::new(None)),
-            exponential_backoff: parking_lot::Mutex::new(ExponentialBackoff::default()),
-            resource_exhausted_backoff: parking_lot::Mutex::new(ExponentialBackoff::default()),
+            exponential_backoff: parking_lot::Mutex::new(TASK_POLL_BACKOFF.build()),
+            resource_exhausted_backoff: parking_lot::Mutex::new(THROTTLE_POLL_BACKOFF.build()),
         });
 
         for _ in 0..20 {
