@@ -1060,7 +1060,9 @@ pub extern "C" fn temporal_core_worker_replay_push(
     history: ByteArrayRef,
 ) -> WorkerReplayPushResult {
     let worker = unsafe { &mut *worker };
-    let worker_replay_pusher = unsafe { &*worker_replay_pusher };
+    // Own the sender across the spawned send so lang can free the pusher immediately after
+    // enqueueing its final history to close the replay stream.
+    let replay_tx = unsafe { &*worker_replay_pusher }.tx.clone();
     let workflow_id = workflow_id.to_string();
     match History::decode(history.to_slice()) {
         Err(err) => {
@@ -1074,8 +1076,7 @@ pub extern "C" fn temporal_core_worker_replay_push(
         }
         Ok(history) => worker.runtime.core.tokio_handle().spawn(async move {
             // Intentionally ignoring error here
-            let _ = worker_replay_pusher
-                .tx
+            let _ = replay_tx
                 .send(HistoryForReplay::new(history, workflow_id))
                 .await;
         }),
@@ -1531,5 +1532,22 @@ mod tests {
             None,
             "default_versioning_behavior should be None after converting from i32 value 0"
         );
+    }
+
+    #[tokio::test]
+    async fn replay_sender_clone_outlives_ffi_pusher() {
+        let (tx, mut rx) = channel(1);
+        let pusher = Box::into_raw(Box::new(WorkerReplayPusher { tx }));
+        let replay_tx = unsafe { &*pusher }.tx.clone();
+
+        temporal_core_worker_replay_pusher_free(pusher);
+        replay_tx
+            .send(HistoryForReplay::new(History::default(), "workflow-id"))
+            .await
+            .expect("the cloned sender must remain valid after the FFI pusher is freed");
+        drop(replay_tx);
+
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_none());
     }
 }
