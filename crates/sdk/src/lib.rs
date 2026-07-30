@@ -77,6 +77,7 @@ pub mod error;
 pub mod interceptors;
 mod workflow_executor;
 mod workflow_future;
+pub mod workflow_interceptors;
 mod workflow_registry;
 #[cfg(feature = "wasm-workflows")]
 mod workflow_wasm;
@@ -90,13 +91,14 @@ pub use crate::error::{
 pub use temporalio_client::Namespace;
 pub use temporalio_workflow::{
     ActivityCancellationType, ActivityCloseTimeouts, ActivityOptions, BaseWorkflowContext,
-    CancellableFuture, ChildWorkflowCancellationType, ChildWorkflowOptions, ContinueAsNewOptions,
-    ContinueAsNewVersioningBehavior, ExternalWorkflowHandle, LocalActivityOptions, Memo, MemoValue,
-    MemoValues, NamespacedWorkflowInfo, NexusOperationCancellationType, NexusOperationOptions,
-    ParentClosePolicy, PatchActivationCallback, PatchActivationInput, RetryPolicy, Signal,
-    SignalData, StartChildWorkflowExecutionFailedCause, StartedChildWorkflow, SyncWorkflowContext,
-    TimerOptions, TimerResult, VersioningIntent, WorkflowContext, WorkflowContextView,
-    WorkflowIdReusePolicy, WorkflowRandomValue, WorkflowResult, WorkflowTermination,
+    CancellableFuture, CancellableFutureWithReason, ChildWorkflowCancellationType,
+    ChildWorkflowOptions, ContinueAsNewOptions, ContinueAsNewVersioningBehavior,
+    ExternalWorkflowHandle, LocalActivityOptions, MemoValue, NexusOperationCancellationType,
+    NexusOperationOptions, ParentClosePolicy, PatchActivationCallback, Signal, SignalData,
+    StartChildWorkflowExecutionFailedCause, StartChildWorkflowOutput, StartedChildWorkflow,
+    StartedNexusOperation, SyncWorkflowContext, TimerOptions, TimerResult, VersioningIntent,
+    WorkflowContext, WorkflowContextView, WorkflowIdReusePolicy, WorkflowRandomValue,
+    WorkflowResult, WorkflowTermination,
 };
 #[cfg(feature = "wasm-workflows")]
 pub use workflow_wasm::WasmWorkflowComponent;
@@ -109,6 +111,7 @@ use crate::{
     interceptors::{ActivityInboundInterceptor, WorkerInterceptor},
     workflow_executor::{TaskHandle, WorkflowExecutor},
     workflow_future::start_workflow,
+    workflow_interceptors::WorkflowInterceptorConstructor,
     workflow_registry::WorkflowDefinitions,
 };
 use anyhow::{Context, anyhow, bail};
@@ -136,7 +139,9 @@ use temporalio_common::{
             workflow_activation::{WorkflowActivation, workflow_activation_job::Variant},
             workflow_completion::WorkflowActivationCompletion,
         },
-        temporal::api::{common::v1::Payload, enums::v1::WorkflowTaskFailedCause},
+        temporal::api::{
+            common::v1::Payload, enums::v1::WorkflowTaskFailedCause, failure::v1::Failure,
+        },
     },
     worker::{WorkerDeploymentOptions, WorkerTaskTypes, build_id_from_current_exe},
 };
@@ -169,6 +174,9 @@ pub struct WorkerOptions {
 
     #[builder(field)]
     workflows: WorkflowDefinitions,
+
+    #[builder(field)]
+    workflow_interceptor_constructors: Vec<WorkflowInterceptorConstructor>,
 
     #[cfg(feature = "wasm-workflows")]
     #[builder(field)]
@@ -345,6 +353,24 @@ impl<S: worker_options_builder::State> WorkerOptionsBuilder<S> {
         Ok(self)
     }
 
+    /// Set the ordered constructors used to create workflow interceptors for each workflow instance.
+    ///
+    /// This replaces any previously configured workflow interceptor constructors.
+    pub fn register_workflow_interceptors(
+        mut self,
+        constructors: Vec<WorkflowInterceptorConstructor>,
+    ) -> Self {
+        self.workflow_interceptor_constructors = constructors;
+        self
+    }
+
+    /// Get a mutable reference to the workflow interceptor constructors list.
+    pub fn workflow_interceptor_constructors_mut(
+        &mut self,
+    ) -> &mut Vec<WorkflowInterceptorConstructor> {
+        &mut self.workflow_interceptor_constructors
+    }
+
     /// Register a prebuilt WASM workflow component that exports one or more workflows.
     #[cfg(feature = "wasm-workflows")]
     pub fn register_wasm_workflow(mut self, component: WasmWorkflowComponent) -> Self {
@@ -405,6 +431,17 @@ impl WorkerOptions {
         self.workflows
             .register_workflow_run_with_factory::<W, F>(factory)?;
         Ok(self)
+    }
+
+    /// Set the ordered constructors used to create workflow interceptors for each workflow instance.
+    ///
+    /// This replaces any previously configured workflow interceptor constructors.
+    pub fn register_workflow_interceptors(
+        &mut self,
+        constructors: Vec<WorkflowInterceptorConstructor>,
+    ) -> &mut Self {
+        self.workflow_interceptor_constructors = constructors;
+        self
     }
 
     /// Register a prebuilt WASM workflow component that exports one or more workflows.
@@ -476,6 +513,7 @@ struct CommonWorker {
     task_queue: String,
     worker_interceptor: Option<Box<dyn WorkerInterceptor>>,
     activity_inbound_interceptors: Vec<Arc<dyn ActivityInboundInterceptor>>,
+    workflow_interceptor_constructors: Vec<WorkflowInterceptorConstructor>,
     client_options: ClientOptions,
     data_converter: DataConverter,
 }
@@ -543,6 +581,49 @@ impl ActivityNotRegisteredError {
     }
 }
 
+async fn encode_workflow_completion(
+    completion: &mut WorkflowActivationCompletion,
+    data_converter: &DataConverter,
+) {
+    let run_id = completion.run_id.clone();
+    if let Err(err) = encode_payloads(
+        completion,
+        data_converter.codec(),
+        &SerializationContextData::Workflow,
+    )
+    .await
+    {
+        error!(run_id, error = %err, "Failed encoding workflow activation completion");
+        *completion = WorkflowActivationCompletion::fail(
+            run_id,
+            Failure {
+                message: format!("Failed encoding completion: {err}"),
+                ..Default::default()
+            },
+            Some(WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure),
+        );
+    }
+}
+
+async fn encode_activity_completion(
+    completion: &mut ActivityTaskCompletion,
+    data_converter: &DataConverter,
+) {
+    if let Err(err) = encode_payloads(
+        completion,
+        data_converter.codec(),
+        &SerializationContextData::Activity,
+    )
+    .await
+    {
+        error!(error = %err, "Failed encoding activity task completion");
+        completion.result = Some(ActivityExecutionResult::fail(Failure::application_failure(
+            format!("Failed encoding activity completion: {err}"),
+            false,
+        )));
+    }
+}
+
 impl Worker {
     /// Create a new worker from an existing client, and options.
     pub fn new(
@@ -568,6 +649,7 @@ impl Worker {
             client_options,
             Default::default(),
             Default::default(),
+            Default::default(),
         )
     }
 
@@ -580,15 +662,26 @@ impl Worker {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let acts = std::mem::take(&mut options.activities);
         let wfs = std::mem::take(&mut options.workflows);
+        let workflow_interceptor_constructors =
+            std::mem::take(&mut options.workflow_interceptor_constructors);
         #[cfg(feature = "wasm-workflows")]
         let wasm_components = std::mem::take(&mut options.wasm_workflow_components);
-        let mut me = Self::new_from_core_definitions(worker, client_options, acts, wfs);
+        let mut me = Self::new_from_core_definitions(
+            worker,
+            client_options,
+            acts,
+            wfs,
+            workflow_interceptor_constructors,
+        );
         me.set_detect_nondeterministic_futures(options.detect_nondeterministic_futures);
         me.workflow_half.patch_activation_callback = options.patch_activation_callback;
         #[cfg(feature = "wasm-workflows")]
         me.workflow_half
             .workflow_definitions
-            .register_wasm_workflows(wasm_components)?;
+            .register_wasm_workflows(
+                wasm_components,
+                !me.common.workflow_interceptor_constructors.is_empty(),
+            )?;
         Ok(me)
     }
 
@@ -597,6 +690,7 @@ impl Worker {
         client_options: ClientOptions,
         activities: ActivityDefinitions,
         workflows: WorkflowDefinitions,
+        workflow_interceptor_constructors: Vec<WorkflowInterceptorConstructor>,
     ) -> Self {
         let data_converter = client_options.data_converter.clone();
         Self {
@@ -605,6 +699,7 @@ impl Worker {
                 worker,
                 worker_interceptor: None,
                 activity_inbound_interceptors: Vec::new(),
+                workflow_interceptor_constructors,
                 client_options,
                 data_converter,
             },
@@ -743,12 +838,7 @@ impl Worker {
             UnboundedReceiverStream::new(completions_rx)
                 .map(Ok)
                 .try_for_each_concurrent(None, |mut completion| async {
-                    encode_payloads(
-                        &mut completion,
-                        common.data_converter.codec(),
-                        &SerializationContextData::Workflow,
-                    )
-                    .await;
+                    encode_workflow_completion(&mut completion, &common.data_converter).await;
                     if let Some(ref i) = common.worker_interceptor {
                         i.on_workflow_activation_completion(&completion).await;
                     }
@@ -773,12 +863,29 @@ impl Worker {
                                     }
                                     o => o?,
                                 };
-                            decode_payloads(
+                            if let Err(err) = decode_payloads(
                                 &mut activation,
                                 common.data_converter.codec(),
                                 &SerializationContextData::Workflow,
                             )
-                            .await;
+                            .await
+                            {
+                                let run_id = activation.run_id;
+                                error!(run_id, error = %err, "Failed decoding workflow activation");
+                                completions_tx
+                                    .send(WorkflowActivationCompletion::fail(
+                                        run_id,
+                                        Failure {
+                                            message: format!("Failed decoding activation: {err}"),
+                                            ..Default::default()
+                                        },
+                                        Some(
+                                            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+                                        ),
+                                    ))
+                                    .expect("Completion channel intact");
+                                continue;
+                            }
                             if let Some(ref i) = common.worker_interceptor {
                                 i.on_workflow_activation(&activation).await?;
                             }
@@ -797,9 +904,6 @@ impl Worker {
                                     "Receive half of completion processor channel cannot be dropped"
                                 );
                             }
-                            // Drive the executor so spawned tasks and sent activations make
-                            // progress.
-                            executor.process_tasks();
                         }
                         // Tell still-alive workflows to evict themselves
                         shutdown_token.cancel();
@@ -807,10 +911,17 @@ impl Worker {
                         // terminate.
                         drop(wf_future_tx);
                         drop(completions_tx);
-                        executor.shutdown().await;
                         Result::<_, anyhow::Error>::Ok(())
                     },
                     wf_future_joiner,
+                    async {
+                        tokio::select! {
+                            _ = executor.drive() => unreachable!("executor driver cannot finish"),
+                            _ = shutdown_token.cancelled() => {}
+                        }
+                        executor.shutdown().await;
+                        Result::<_, anyhow::Error>::Ok(())
+                    },
                 )
                 }).await
             },
@@ -824,12 +935,28 @@ impl Worker {
                             break;
                         }
                         let mut activity = activity?;
-                        decode_payloads(
+                        if let Err(err) = decode_payloads(
                             &mut activity,
                             common.data_converter.codec(),
                             &SerializationContextData::Activity,
                         )
-                        .await;
+                        .await
+                        {
+                            error!(error = %err, "Failed decoding activity task");
+                            let mut completion = ActivityTaskCompletion {
+                                task_token: activity.task_token,
+                                result: Some(ActivityExecutionResult::fail(
+                                    Failure::application_failure(
+                                        format!("Failed decoding activity task: {err}"),
+                                        false,
+                                    ),
+                                )),
+                            };
+                            encode_activity_completion(&mut completion, &common.data_converter)
+                                .await;
+                            common.worker.complete_activity_task(completion).await?;
+                            continue;
+                        }
                         match act_half.activity_task_handler(
                             common.worker.clone(),
                             common.client_options.clone(),
@@ -856,12 +983,8 @@ impl Worker {
                                     task_token,
                                     result: Some(ActivityExecutionResult::fail(failure)),
                                 };
-                                encode_payloads(
-                                    &mut completion,
-                                    common.data_converter.codec(),
-                                    &SerializationContextData::Activity,
-                                )
-                                .await;
+                                encode_activity_completion(&mut completion, &common.data_converter)
+                                    .await;
                                 common.worker.complete_activity_task(completion).await?;
                             }
                             Err(ActivityTaskHandlerError::Fatal(err)) => return Err(err),
@@ -894,6 +1017,17 @@ impl Worker {
         self.common
             .activity_inbound_interceptors
             .push(Arc::new(interceptor));
+    }
+
+    /// Set the ordered constructors used to create workflow interceptors for each workflow instance.
+    ///
+    /// This replaces any previously configured constructors. Existing workflow instances retain
+    /// their current interceptors; the new constructors apply when later instances are created.
+    pub fn register_workflow_interceptors(
+        &mut self,
+        constructors: Vec<WorkflowInterceptorConstructor>,
+    ) {
+        self.common.workflow_interceptor_constructors = constructors;
     }
 
     /// Turns this rust worker into a new worker with all the same workflows and activities
@@ -961,6 +1095,7 @@ impl WorkflowHalf {
                         common.data_converter.clone(),
                         self.detect_nondeterministic_futures,
                         self.patch_activation_callback.clone(),
+                        common.workflow_interceptor_constructors.clone(),
                     ) {
                         Ok(result) => result,
                         Err(e) => {
@@ -1135,12 +1270,7 @@ impl ActivityHalf {
                         task_token,
                         result: Some(result),
                     };
-                    encode_payloads(
-                        &mut completion,
-                        codec_data_converter.codec(),
-                        &SerializationContextData::Activity,
-                    )
-                    .await;
+                    encode_activity_completion(&mut completion, &codec_data_converter).await;
                     worker.complete_activity_task(completion).await?;
                     Ok::<_, anyhow::Error>(())
                 });
@@ -1216,8 +1346,53 @@ impl PrintablePanicType for EndPrintingAttempts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activities::ActivityError;
+    use crate::{activities::ActivityError, workflow_interceptors::WorkflowInterceptor};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use temporalio_common::{
+        data_converters::{
+            DefaultFailureConverter, PayloadCodec, PayloadConversionError, PayloadConverter,
+        },
+        protos::coresdk::{
+            activity_result::activity_execution_result,
+            workflow_commands::{CompleteWorkflowExecution, workflow_command},
+            workflow_completion::workflow_activation_completion,
+        },
+    };
     use temporalio_macros::{activities, activity_definitions, workflow, workflow_methods};
+
+    #[derive(Default)]
+    struct FailingEncodeCodec {
+        calls: AtomicUsize,
+    }
+
+    impl PayloadCodec for FailingEncodeCodec {
+        fn encode(
+            &self,
+            _: &SerializationContextData,
+            _: Vec<Payload>,
+        ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Err(PayloadConversionError::EncodingError(
+                    "codec encode failed".into(),
+                ))
+            }
+            .boxed()
+        }
+
+        fn decode(
+            &self,
+            _: &SerializationContextData,
+            payloads: Vec<Payload>,
+        ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+            async move { Ok(payloads) }.boxed()
+        }
+    }
+
+    struct NoopWorkflowInterceptor;
+
+    impl WorkflowInterceptor for NoopWorkflowInterceptor {}
 
     struct MyActivities {}
 
@@ -1256,6 +1431,71 @@ mod tests {
     fn test_activity_registration() {
         let act_instance = MyActivities {};
         let _ = WorkerOptions::new("task_q").register_activities(act_instance);
+    }
+
+    #[tokio::test]
+    async fn workflow_completion_codec_error_uses_unencoded_failure() {
+        let codec = Arc::new(FailingEncodeCodec::default());
+        let data_converter = DataConverter::new(
+            PayloadConverter::default(),
+            DefaultFailureConverter,
+            codec.clone(),
+        );
+        let mut completion = WorkflowActivationCompletion::from_cmd(
+            "run-id",
+            workflow_command::Variant::CompleteWorkflowExecution(CompleteWorkflowExecution {
+                result: Some(Payload::default()),
+            }),
+        );
+
+        encode_workflow_completion(&mut completion, &data_converter).await;
+
+        let Some(workflow_activation_completion::Status::Failed(failed)) = completion.status else {
+            panic!("expected failed workflow completion")
+        };
+        assert_eq!(
+            failed.failure.unwrap().message,
+            "Failed encoding completion: Encoding error: codec encode failed"
+        );
+        assert_eq!(
+            failed.force_cause,
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure as i32
+        );
+        assert_eq!(codec.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn activity_completion_codec_error_uses_unencoded_failure() {
+        let codec = Arc::new(FailingEncodeCodec::default());
+        let data_converter = DataConverter::new(
+            PayloadConverter::default(),
+            DefaultFailureConverter,
+            codec.clone(),
+        );
+        let mut completion = ActivityTaskCompletion {
+            task_token: vec![],
+            result: Some(ActivityExecutionResult::ok(Payload::default())),
+        };
+
+        encode_activity_completion(&mut completion, &data_converter).await;
+
+        let Some(activity_execution_result::Status::Failed(failed)) =
+            completion.result.unwrap().status
+        else {
+            panic!("expected failed activity completion")
+        };
+        let failure = failed.failure.unwrap();
+        assert_eq!(
+            failure.message,
+            "Failed encoding activity completion: Encoding error: codec encode failed"
+        );
+        assert!(matches!(
+            failure.failure_info,
+            Some(
+                temporalio_common::protos::temporal::api::failure::v1::failure::FailureInfo::ApplicationFailureInfo(info)
+            ) if !info.non_retryable
+        ));
+        assert_eq!(codec.calls.load(Ordering::SeqCst), 1);
     }
 
     // Compile-only test for workflow context invocation
@@ -1339,6 +1579,21 @@ mod tests {
         let _ = WorkerOptions::new("task_q")
             .register_workflow::<MyWorkflow>()
             .unwrap();
+    }
+
+    #[test]
+    fn workflow_interceptor_registration_replaces_previous_constructors() {
+        let mut options = WorkerOptions::new("task_q").build();
+        options.register_workflow_interceptors(vec![
+            WorkflowInterceptorConstructor::new(|_| NoopWorkflowInterceptor),
+            WorkflowInterceptorConstructor::new(|_| NoopWorkflowInterceptor),
+        ]);
+        assert_eq!(options.workflow_interceptor_constructors.len(), 2);
+
+        options.register_workflow_interceptors(vec![WorkflowInterceptorConstructor::new(|_| {
+            NoopWorkflowInterceptor
+        })]);
+        assert_eq!(options.workflow_interceptor_constructors.len(), 1);
     }
 
     #[test]
