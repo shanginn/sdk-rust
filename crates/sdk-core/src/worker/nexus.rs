@@ -566,27 +566,42 @@ fn payloads_too_large_nexus_failure(violation: &PayloadLimitViolation) -> NexusT
 
 fn parse_request_timeout(timeout: &str) -> Result<Duration, anyhow::Error> {
     let timeout = timeout.trim();
-    let (value, unit) = timeout.split_at(
-        timeout
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(timeout.len()),
-    );
-
-    match unit {
-        "m" => value
-            .parse::<f64>()
-            .map(|v| Duration::from_secs_f64(60.0 * v))
-            .map_err(Into::into),
-        "s" => value
-            .parse::<f64>()
-            .map(Duration::from_secs_f64)
-            .map_err(Into::into),
-        "ms" => value
-            .parse::<f64>()
-            .map_err(anyhow::Error::from)
-            .and_then(|v| Duration::try_from_secs_f64(v / 1000.0).map_err(Into::into)),
-        _ => Err(anyhow!("Invalid timeout format")),
+    let (expired, timeout) = match timeout.strip_prefix('-') {
+        Some(timeout) => (true, timeout),
+        None => (false, timeout),
+    };
+    if timeout.starts_with('+') {
+        return Err(anyhow!("Invalid timeout format"));
     }
+
+    // The public Nexus wire grammar uses ms/s/m, but Temporal Server rewrites
+    // Request-Timeout to a remaining Go duration before dispatch. At the
+    // deadline that value can be negative and use µs/ns precision. Treat an
+    // elapsed remaining budget as an immediate timeout so the language SDK
+    // still receives a CancelNexusTask instead of running the handler without
+    // a cancellation signal.
+    let (value, seconds_per_unit) = [
+        ("ms", 1e-3),
+        ("us", 1e-6),
+        ("µs", 1e-6),
+        ("μs", 1e-6),
+        ("ns", 1e-9),
+        ("s", 1.0),
+        ("m", 60.0),
+    ]
+    .into_iter()
+    .find_map(|(unit, seconds)| timeout.strip_suffix(unit).map(|value| (value, seconds)))
+    .ok_or_else(|| anyhow!("Invalid timeout format"))?;
+
+    let value = value.parse::<f64>()?;
+    if !value.is_finite() {
+        return Err(anyhow!("Invalid timeout format"));
+    }
+    if expired || value == 0.0 {
+        return Ok(Duration::ZERO);
+    }
+
+    Duration::try_from_secs_f64(value * seconds_per_unit).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -612,6 +627,18 @@ mod tests {
             parse_request_timeout("9.155416ms").unwrap(),
             Duration::from_secs_f64(9.155416 / 1000.0)
         );
+        assert_eq!(
+            parse_request_timeout("250.5µs").unwrap(),
+            Duration::from_nanos(250_500)
+        );
+        assert_eq!(
+            parse_request_timeout("125ns").unwrap(),
+            Duration::from_nanos(125)
+        );
+        assert_eq!(parse_request_timeout("-60.208µs").unwrap(), Duration::ZERO);
+        assert_eq!(parse_request_timeout("-1ms").unwrap(), Duration::ZERO);
+        assert!(parse_request_timeout("+1s").is_err());
+        assert!(parse_request_timeout("1h").is_err());
     }
 
     #[test]
